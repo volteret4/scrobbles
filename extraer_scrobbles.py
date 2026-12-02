@@ -257,7 +257,16 @@ def _commit_stats(conn, total_stats: dict, partial_stats: dict):
 # ─────────────────────────────────────────────
 #  LAST.FM
 # ─────────────────────────────────────────────
+class LastfmError(RuntimeError):
+    """Error de la API de Last.fm que no se arregla reintentando
+    (p. ej. 33 «Pro Required»: la API key exige suscripción Pro)."""
+
+# Se pone a True si Last.fm rechaza la API key, para no seguir pidiéndole
+# tags de géneros (que irían todas a MusicBrainz igualmente).
+LFM_DISABLED = False
+
 def lfm_get(method, max_retries=6, **params):
+    global LFM_DISABLED
     p = {"method": method, "api_key": LASTFM_API_KEY, "format": "json", **params}
     for attempt in range(max_retries):
         try:
@@ -273,6 +282,14 @@ def lfm_get(method, max_retries=6, **params):
                       end="", flush=True)
                 time.sleep(wait)
                 continue
+            if r.status_code in (401, 403):
+                try:
+                    j = r.json()
+                except ValueError:
+                    j = {}
+                if j.get("error") in (10, 26, 33):  # key inválida/suspendida/Pro
+                    LFM_DISABLED = True
+                    raise LastfmError(f"Last.fm error {j['error']}: {j.get('message', '')}")
             r.raise_for_status()
             return r.json()
         except (requests.exceptions.ConnectionError,
@@ -600,7 +617,7 @@ def enrich_genres(conn, source="both"):
     print(f"\n  Géneros para {len(artists)} artistas ({source})...")
     for i, (aid, name) in enumerate(artists, 1):
         gs = []
-        if source in ("lastfm", "both") and LASTFM_API_KEY:
+        if source in ("lastfm", "both") and LASTFM_API_KEY and not LFM_DISABLED:
             gs = fetch_lastfm_tags(name)
         if not gs and source in ("musicbrainz", "both"):
             gs = fetch_mb_tags(name)
@@ -954,6 +971,7 @@ def main():
     init_db(conn)
 
     # ── Last.fm ──────────────────────────────────────────────────────────────
+    lfm_error = None
     if has_lfm:
         last_lfm = last_ts_for_source(conn, "lastfm")
         # Si hay cursor guardado, ignoramos last_lfm (la sesión anterior
@@ -971,9 +989,16 @@ def main():
             print("\n📡 Last.fm — primera ejecución, historial completo")
 
         print("\n⬇️  Last.fm...")
-        s = fetch_lastfm(conn, LASTFM_USERNAME, from_ts=from_ts_lfm)
-        print(f"   Nuevos: {s['new']:,}  Dup-exacto: {s['dup_exact']:,}  "
-              f"Sin artista: {s['no_artist']:,}")
+        try:
+            s = fetch_lastfm(conn, LASTFM_USERNAME, from_ts=from_ts_lfm)
+        except Exception as exc:
+            # Que un fallo de Last.fm no impida bajar ListenBrainz ni exportar;
+            # el error se repite al final y el script sale con código 1.
+            lfm_error = f"{exc.__class__.__name__}: {exc}"
+            print(f"\n❌ Last.fm falló, sigo con el resto: {lfm_error}")
+        else:
+            print(f"   Nuevos: {s['new']:,}  Dup-exacto: {s['dup_exact']:,}  "
+                  f"Sin artista: {s['no_artist']:,}")
 
     # ── ListenBrainz ─────────────────────────────────────────────────────────
     if has_lb:
@@ -1010,6 +1035,9 @@ def main():
     conn.close()
     print("\n✅ ¡Listo! Abre estadisticas_lastfm.html")
     print("   Necesitas en la misma carpeta: lastfm_stats.json + lastfm_detail.json")
+    if lfm_error:
+        print(f"\n❌ Last.fm no se actualizó: {lfm_error}")
+        raise SystemExit(1)
 
 if __name__ == "__main__":
     main()
