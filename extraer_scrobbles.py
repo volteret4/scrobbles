@@ -991,6 +991,15 @@ def main():
         print("\n⬇️  Last.fm...")
         try:
             s = fetch_lastfm(conn, LASTFM_USERNAME, from_ts=from_ts_lfm)
+        except LastfmError as exc:
+            if "error 33" not in str(exc):
+                lfm_error = f"{exc.__class__.__name__}: {exc}"
+                print(f"\n❌ Last.fm falló, sigo con el resto: {lfm_error}")
+            else:
+                # Desde dic. 2026 leer la API exige Pro. Los scrobbles siguen
+                # llegando por ListenBrainz, así que no es un fallo del job.
+                print("\n⏭️  Last.fm pide cuenta Pro para leer scrobbles: se salta; "
+                      "las escuchas nuevas llegan por ListenBrainz.")
         except Exception as exc:
             # Que un fallo de Last.fm no impida bajar ListenBrainz ni exportar;
             # el error se repite al final y el script sale con código 1.
