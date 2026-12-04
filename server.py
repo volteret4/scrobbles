@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Servidor mínimo de lastfm_scrobbles: no tiene web.
+Servidor mínimo de scrobbles: no tiene web.
 
-- POST /api/jobs/run {"job": "lastfm-scrobbles-daily"} lanza extraer_scrobbles.py y espera.
+- POST /api/jobs/run {"job": "scrobbles-daily"} lanza extraer_scrobbles.py y espera.
 - Con SYNC_EVERY_HOURS > 0 lo lanza también al arrancar y cada esas horas.
 - GET /health.
 """
@@ -20,7 +20,7 @@ app = Flask(__name__)
 
 # Si un programador externo (cron, Ofelia) lanza extraer_scrobbles.py, que use este mismo comando.
 JOBS = [
-    {"id": "lastfm-scrobbles-daily", "label": "Extraer scrobbles (Last.fm + ListenBrainz)",
+    {"id": "scrobbles-daily", "label": "Extraer scrobbles (ListenBrainz)",
      "cmd": ["python3", "extraer_scrobbles.py"], "timeout": 1800},
 ]
 

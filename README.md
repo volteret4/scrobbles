@@ -1,18 +1,20 @@
-# lastfm_scrobbles
+# scrobbles
 
-Descarga todo tu historial de escuchas de **Last.fm** y de **ListenBrainz**, quita los duplicados entre los dos y lo guarda en una base SQLite (`lastfm_stats.db`) que otros programas pueden leer sin volver a pedírselo a la API.
+Descarga todo tu historial de escuchas de **ListenBrainz** y lo guarda en una base SQLite (`lastfm_stats.db`) que otros programas pueden leer sin volver a pedírselo a la API.
+
+Antes se llamaba `lastfm_scrobbles` y también bajaba de Last.fm. Desde diciembre de 2026 la API de Last.fm solo deja leer con cuenta Pro, pero sigue aceptando scrobbles. Si enlazas tu cuenta de ListenBrainz con la de Last.fm, las dos tienen el mismo historial, así que basta con ListenBrainz. Si tu base ya tenía escuchas de Last.fm, se quedan.
 
 - **Incremental y reanudable:** la primera vez baja todo (con un historial largo, puede llevar un buen rato); después solo lo nuevo. Si se corta, sigue donde iba.
-- **Sin duplicados:** la misma canción del mismo artista en un margen de 2 minutos es una sola escucha. Si está en los dos servicios, se queda la de Last.fm.
-- **Géneros:** los de cada artista, de Last.fm y MusicBrainz.
+- **Sin duplicados:** la misma canción del mismo artista en un margen de 2 minutos es una sola escucha, también contra las que ya estaban en la base.
+- **Géneros:** los de cada artista, de MusicBrainz.
 - **Resúmenes en JSON:** `lastfm_stats.json` (totales, tops, escuchas por mes, hora y día de la semana) y `lastfm_detail.json` (detalle por artista, disco y género), listos para una web de estadísticas.
 
 ## Instalación
 
-Necesitas Docker y al menos una cuenta (Last.fm o ListenBrainz). Para Last.fm hace falta una [API key](https://www.last.fm/api/account/create).
+Necesitas Docker y una cuenta de [ListenBrainz](https://listenbrainz.org/).
 
 ```bash
-git clone https://github.com/volteret4/lastfm_scrobbles.git && cd lastfm_scrobbles && cp .env.example .env
+git clone https://github.com/volteret4/scrobbles.git && cd scrobbles && cp .env.example .env
 ```
 
 Rellena `.env` y arranca:
@@ -21,7 +23,7 @@ Rellena `.env` y arranca:
 mkdir -p datos && docker compose up -d --build
 ```
 
-**Actualización automática:** el compose trae su propia [Ofelia](https://github.com/mcuadros/ofelia), que lanza `extraer_scrobbles.py` cada noche a las 00:00 (trabajo `lastfm-scrobbles-daily`, el mismo horario que en REPEAT-ONE). Para cambiar la hora, edita la etiqueta `ofelia.job-exec.lastfm-scrobbles-daily.schedule` (`seg min hora día mes día-semana`); para desactivarla, `docker compose stop ofelia`. Esta Ofelia solo ve los contenedores de este repo y necesita el socket de Docker en solo lectura. El resultado de cada ejecución se ve en su log:
+**Actualización automática:** el compose trae su propia [Ofelia](https://github.com/mcuadros/ofelia), que lanza `extraer_scrobbles.py` cada noche a las 00:00 (trabajo `scrobbles-daily`, el mismo horario que en tumtumpa). Para cambiar la hora, edita la etiqueta `ofelia.job-exec.scrobbles-daily.schedule` (`seg min hora día mes día-semana`); para desactivarla, `docker compose stop ofelia`. Esta Ofelia solo ve los contenedores de este repo y necesita el socket de Docker en solo lectura. El resultado de cada ejecución se ve en su log:
 
 ```bash
 docker compose logs -f ofelia
@@ -32,7 +34,7 @@ Si prefieres no usar Ofelia, `SYNC_EVERY_HOURS=24` hace que el propio servicio s
 Para sincronizar a mano en cualquier momento:
 
 ```bash
-curl -X POST -H 'Content-Type: application/json' -d '{"job":"lastfm-scrobbles-daily"}' http://127.0.0.1:8797/api/jobs/run
+curl -X POST -H 'Content-Type: application/json' -d '{"job":"scrobbles-daily"}' http://127.0.0.1:8797/api/jobs/run
 ```
 
 Sin Docker:
@@ -45,7 +47,7 @@ pip install -r requirements.txt && python3 extraer_scrobbles.py
 
 | Tabla | Contenido |
 |---|---|
-| `scrobbles` | Una fila por escucha: `artist_id`, `album_id`, `track`, `ts` (Unix), `ts_iso`, `source` (`lastfm` o `listenbrainz`) |
+| `scrobbles` | Una fila por escucha: `artist_id`, `album_id`, `track`, `ts` (Unix), `ts_iso`, `source` (`listenbrainz`, o `lastfm` en las escuchas antiguas) |
 | `artists` | `name`, `name_normalized`, `mbid` |
 | `albums` | `artist_id`, `name`, `mbid` |
 | `genres`, `artist_genres` | Géneros de cada artista |
@@ -65,13 +67,12 @@ Otros programas deben abrirla en solo lectura: en Docker, montando la carpeta co
 - [lastfm_explorer](https://github.com/volteret4/lastfm_explorer): buscador de tu historial por fecha, género, sello…
 - [dieta_sonora](https://github.com/volteret4/dieta_sonora): sus estadísticas.
 
-Es un módulo de [REPEAT-ONE](https://volteret4.github.io/repeat-one-web/), y funciona igual por separado.
+Es un módulo de [tumtumpa](https://volteret4.github.io/tumtumpa-web/), y funciona igual por separado.
 
 ## Variables
 
 | Variable | Para qué |
 |---|---|
-| `LASTFM_API_KEY`, `LASTFM_USERNAME` | Last.fm |
 | `LB_USERNAME`, `LB_TOKEN` | ListenBrainz (token solo si es privado) |
 | `MB_CONTACT` | Contacto para MusicBrainz, que lo pide en cada consulta |
 | `SYNC_EVERY_HOURS` | Sincronización sin Ofelia, cada N horas (0, por defecto, la desactiva) |

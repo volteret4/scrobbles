@@ -1,31 +1,33 @@
 #!/usr/bin/env python3
 """
-Scrobble Extractor — Last.fm + ListenBrainz
-Descarga historial de ambos servicios, deduplica y exporta:
+Scrobble Extractor — ListenBrainz
+Descarga el historial de ListenBrainz, deduplica y exporta:
   - lastfm_stats.json   (carga inicial: resúmenes + matriz horaria)
   - lastfm_detail.json  (carga perezosa: detalle por entidad)
+
+Desde dic. 2026 la API de lectura de Last.fm exige Pro (error 33). Last.fm
+sigue recibiendo scrobbles y la cuenta de ListenBrainz está enlazada a él,
+así que ListenBrainz tiene el mismo historial: es la única fuente. Las
+escuchas que ya se bajaron de Last.fm se quedan en la base (source='lastfm').
 
 Uso:
     pip install requests python-dotenv
     python extraer_scrobbles.py
 
 Variables de entorno (.env):
-    LASTFM_API_KEY       — API key de Last.fm (requerida para Last.fm)
-    LASTFM_USERNAME      — usuario de Last.fm
     LB_USERNAME          — usuario de ListenBrainz
     LB_TOKEN             — token de ListenBrainz (opcional, para cuentas privadas)
 
 Deduplicación:
-  - Mismo servicio: UNIQUE(artist_id, track_normalized, ts) exacto.
-  - Entre servicios: ventana de ±DEDUP_WINDOW_SECS segundos con mismo
-    artista normalizado y pista normalizada. El registro del servicio
-    primario (Last.fm) tiene precedencia; el de LB se descarta si ya
-    existe uno dentro de la ventana.
+  - Exacta: UNIQUE(artist_id, track_normalized, ts).
+  - Por ventana: una escucha de ListenBrainz se descarta si ya hay otra del
+    mismo artista y pista normalizados a ±DEDUP_WINDOW_SECS segundos (p. ej.
+    la misma escucha bajada antes de Last.fm).
 
 Resiliencia:
-  - Volcado incremental cada SAVE_EVERY páginas/lotes directamente en la BD.
-  - Tabla sync_state guarda el cursor de cada servicio para poder reanudar
-    exactamente donde se interrumpió, sin perder ningún scrobble ya descargado.
+  - Volcado incremental por lotes directamente en la BD.
+  - Tabla sync_state guarda el cursor para poder reanudar exactamente donde
+    se interrumpió, sin perder ningún scrobble ya descargado.
   - Reintentos automáticos con backoff exponencial ante fallos de red.
 """
 
@@ -44,27 +46,20 @@ except (ImportError, FileNotFoundError, RuntimeError):
 # ─────────────────────────────────────────────
 #  CONFIGURACIÓN
 # ─────────────────────────────────────────────
-LASTFM_API_KEY  = os.getenv("LASTFM_API_KEY", "")
-LASTFM_USERNAME = os.getenv("LASTFM_USERNAME", "")
 LB_USERNAME     = os.getenv("LB_USERNAME", "")
 LB_TOKEN        = os.getenv("LB_TOKEN", "")   # opcional
 
-LASTFM_BASE  = "https://ws.audioscrobbler.com/2.0/"
 LB_BASE      = "https://api.listenbrainz.org/1/"
 MB_BASE      = "https://musicbrainz.org/ws/2/"
-MB_UA        = f"ScrobbleExtractor/1.0 ( {os.getenv('MB_CONTACT') or 'https://github.com/volteret4/lastfm_scrobbles'} )"
+MB_UA        = f"ScrobbleExtractor/1.0 ( {os.getenv('MB_CONTACT') or 'https://github.com/volteret4/scrobbles'} )"
 MB_RATE_LIMIT = 1.1
 
 DB_PATH          = os.getenv("LASTFM_DB", "lastfm_stats.db")
 JSON_PATH        = os.getenv("LASTFM_JSON", "lastfm_stats.json")
 DETAIL_JSON_PATH = os.getenv("LASTFM_DETAIL_JSON", "lastfm_detail.json")
 
-# Ventana de dedup entre servicios (segundos).
+# Ventana de dedup (segundos): misma escucha con timestamps algo distintos.
 DEDUP_WINDOW_SECS = 120
-
-# Guardar en BD cada cuántas páginas (Last.fm) o lotes (LB).
-# Aumenta este valor si la BD es muy lenta, redúcelo para mayor seguridad.
-SAVE_EVERY = 5   # ~1000 scrobbles para LFM (200/página), ~500 para LB (100/lote)
 
 MATRIX_TOP_ARTISTS = 25
 MATRIX_TOP_ALBUMS  = 25
@@ -214,7 +209,7 @@ def is_duplicate(conn, artist_id: int, track_norm: str, ts: int) -> bool:
     ).fetchone()
     return row is not None
 
-def save_scrobbles(conn, scrobbles: list[dict], source: str = "lastfm") -> dict:
+def save_scrobbles(conn, scrobbles: list[dict], source: str = "listenbrainz") -> dict:
     """
     Inserta una lista de scrobbles evitando duplicados (exactos y de ventana cruzada).
     NO hace commit — el llamador decide cuándo commitear.
@@ -230,7 +225,7 @@ def save_scrobbles(conn, scrobbles: list[dict], source: str = "lastfm") -> dict:
         album_id   = get_or_create_album(conn, artist_id, s["album"]) if s.get("album") else None
         track_norm = _normalize(s["track"]) if s.get("track") else ""
 
-        # Comprobación de ventana para fuentes secundarias (LB)
+        # Comprobación de ventana (p. ej. la misma escucha ya bajada de Last.fm)
         if source != "lastfm" and is_duplicate(conn, artist_id, track_norm, s["ts"]):
             stats["dup_cross"] += 1
             continue
@@ -253,160 +248,6 @@ def _commit_stats(conn, total_stats: dict, partial_stats: dict):
     conn.commit()
     for k in total_stats:
         total_stats[k] += partial_stats.get(k, 0)
-
-# ─────────────────────────────────────────────
-#  LAST.FM
-# ─────────────────────────────────────────────
-class LastfmError(RuntimeError):
-    """Error de la API de Last.fm que no se arregla reintentando
-    (p. ej. 33 «Pro Required»: la API key exige suscripción Pro)."""
-
-# Se pone a True si Last.fm rechaza la API key, para no seguir pidiéndole
-# tags de géneros (que irían todas a MusicBrainz igualmente).
-LFM_DISABLED = False
-
-def lfm_get(method, max_retries=6, **params):
-    global LFM_DISABLED
-    p = {"method": method, "api_key": LASTFM_API_KEY, "format": "json", **params}
-    for attempt in range(max_retries):
-        try:
-            r = requests.get(LASTFM_BASE, params=p, timeout=30)
-            if r.status_code == 429:
-                wait = int(r.headers.get("Retry-After", 10))
-                print(f"\n  LFM: rate limit, esperando {wait}s...", end="", flush=True)
-                time.sleep(wait + 1)
-                continue
-            if r.status_code in (500, 502, 503, 504):
-                wait = 5 * (2 ** attempt)
-                print(f"\n  LFM: HTTP {r.status_code}, reintento {attempt+1}/{max_retries} en {wait}s...",
-                      end="", flush=True)
-                time.sleep(wait)
-                continue
-            if r.status_code in (401, 403):
-                try:
-                    j = r.json()
-                except ValueError:
-                    j = {}
-                if j.get("error") in (10, 26, 33):  # key inválida/suspendida/Pro
-                    LFM_DISABLED = True
-                    raise LastfmError(f"Last.fm error {j['error']}: {j.get('message', '')}")
-            r.raise_for_status()
-            return r.json()
-        except (requests.exceptions.ConnectionError,
-                requests.exceptions.Timeout,
-                requests.exceptions.SSLError) as exc:
-            if attempt >= max_retries - 1:
-                raise
-            wait = 5 * (2 ** attempt)
-            print(f"\n  LFM: error de red ({exc.__class__.__name__}), "
-                  f"reintento {attempt+1}/{max_retries} en {wait}s...", end="", flush=True)
-            time.sleep(wait)
-    raise RuntimeError(f"LFM: máximo de reintentos alcanzado para {method}")
-
-def fetch_lastfm(conn, username: str, from_ts: int = 0) -> dict:
-    """
-    Descarga scrobbles de Last.fm guardando directamente en la BD cada SAVE_EVERY páginas.
-    Reanuda desde el cursor guardado si la ejecución anterior se interrumpió.
-    """
-    total_stats = {"new": 0, "dup_exact": 0, "dup_cross": 0, "no_artist": 0}
-
-    # ── Cursor de reanudación ──────────────────────────────────────────────
-    saved_from = state_get(conn, "lfm_from_ts")
-    saved_page = state_get(conn, "lfm_page_cursor")
-
-    if saved_from is not None and int(saved_from) == from_ts and saved_page is not None:
-        start_page = int(saved_page)
-        print(f"  ⏩ Reanudando Last.fm desde página {start_page} "
-              f"(sesión anterior interrumpida)")
-    else:
-        start_page = 1
-        state_set(conn, "lfm_from_ts", from_ts)
-        state_set(conn, "lfm_page_cursor", 1)
-
-    # ── Primera petición para conocer total de páginas ─────────────────────
-    params: dict = {"user": username, "limit": 200, "page": start_page, "extended": 0}
-    if from_ts:
-        params["from"] = from_ts
-    data = lfm_get("user.getRecentTracks", **params)
-    tracks_meta = data.get("recenttracks", {})
-    attr = tracks_meta.get("@attr", {})
-    total_pages  = int(attr.get("totalPages", 1))
-    total_remote = int(attr.get("total", 0))
-    print(f"  → {total_remote:,} scrobbles en {total_pages} páginas "
-          f"(iniciando en página {start_page})")
-
-    pending = []
-    pages_since_save = 0
-
-    def _flush(force=False):
-        nonlocal pending, pages_since_save
-        if not pending:
-            return
-        if force or pages_since_save >= SAVE_EVERY:
-            st = save_scrobbles(conn, pending, source="lastfm")
-            _commit_stats(conn, total_stats, st)
-            pending = []
-            pages_since_save = 0
-
-    def _process_page(track_list, page_num):
-        nonlocal pages_since_save
-        for t in track_list:
-            if t.get("@attr", {}).get("nowplaying"):
-                continue
-            di = t.get("date")
-            if not di:
-                continue
-            ts = int(di.get("uts", 0))
-            pending.append({
-                "artist": t.get("artist", {}).get("#text", "").strip(),
-                "album":  t.get("album",  {}).get("#text", "").strip(),
-                "track":  t.get("name", "").strip(),
-                "ts":     ts,
-                "ts_iso": datetime.fromtimestamp(ts, tz=timezone.utc).isoformat(),
-            })
-        pages_since_save += 1
-        state_set(conn, "lfm_page_cursor", page_num + 1)
-
-    # Procesar la primera página ya descargada
-    track_list = tracks_meta.get("track", [])
-    if isinstance(track_list, dict):
-        track_list = [track_list]
-    _process_page(track_list, start_page)
-    print(f"  Página {start_page}/{total_pages}", end="\r")
-
-    # ── Resto de páginas ───────────────────────────────────────────────────
-    for page in range(start_page + 1, total_pages + 1):
-        _flush()
-        params["page"] = page
-        data = lfm_get("user.getRecentTracks", **params)
-        track_list = data.get("recenttracks", {}).get("track", [])
-        if isinstance(track_list, dict):
-            track_list = [track_list]
-        _process_page(track_list, page)
-        print(f"  Página {page}/{total_pages}  (nuevos acum.: {total_stats['new']:,})", end="\r")
-        time.sleep(0.25)
-
-    _flush(force=True)
-
-    # ── Limpiar cursor al terminar correctamente ───────────────────────────
-    state_del(conn, "lfm_from_ts", "lfm_page_cursor")
-    print(f"\n  ✓ Last.fm completo")
-    return total_stats
-
-def fetch_lastfm_tags(artist):
-    try:
-        data = lfm_get("artist.getTopTags", artist=artist, autocorrect=1)
-        tags = data.get("toptags", {}).get("tag", [])
-        res  = []
-        for t in tags[:5]:
-            n, c = t.get("name", "").strip().lower(), int(t.get("count", 0))
-            if c < 10:
-                break
-            if n not in GENRE_BLACKLIST and len(n) > 1:
-                res.append(n.title())
-        return res[:3]
-    except Exception:
-        return []
 
 # ─────────────────────────────────────────────
 #  LISTENBRAINZ
@@ -610,17 +451,13 @@ def fetch_mb_tags(artist):
     except Exception:
         return []
 
-def enrich_genres(conn, source="both"):
+def enrich_genres(conn):
     artists = conn.execute(
         "SELECT artist_id,name FROM artists WHERE genres_fetched=0 ORDER BY artist_id"
     ).fetchall()
-    print(f"\n  Géneros para {len(artists)} artistas ({source})...")
+    print(f"\n  Géneros para {len(artists)} artistas (MusicBrainz)...")
     for i, (aid, name) in enumerate(artists, 1):
-        gs = []
-        if source in ("lastfm", "both") and LASTFM_API_KEY and not LFM_DISABLED:
-            gs = fetch_lastfm_tags(name)
-        if not gs and source in ("musicbrainz", "both"):
-            gs = fetch_mb_tags(name)
+        gs = fetch_mb_tags(name)
         for g in gs:
             link_artist_genre(conn, aid, get_or_create_genre(conn, g))
         conn.execute("UPDATE artists SET genres_fetched=1 WHERE artist_id=?", (aid,))
@@ -946,22 +783,15 @@ def export_detail_json(conn, path):
 #  MAIN
 # ─────────────────────────────────────────────
 def main():
-    print("🎵 Scrobble Extractor — Last.fm + ListenBrainz")
+    print("🎵 Scrobble Extractor — ListenBrainz")
     print("=" * 50)
 
-    has_lfm = bool(LASTFM_API_KEY and LASTFM_USERNAME)
-    has_lb  = bool(LB_USERNAME)
-
-    if not has_lfm and not has_lb:
-        print("❌ Configura al menos uno de los servicios en .env:")
-        print("   Last.fm:       LASTFM_API_KEY + LASTFM_USERNAME")
-        print("   ListenBrainz:  LB_USERNAME  (+ LB_TOKEN opcional)")
+    if not LB_USERNAME:
+        print("❌ Configura LB_USERNAME (+ LB_TOKEN opcional) en .env")
         raise SystemExit(1)
 
-    print(f"\n  Last.fm:       {'✓ ' + LASTFM_USERNAME if has_lfm else '— no configurado'}")
-    print(f"  ListenBrainz:  {'✓ ' + LB_USERNAME     if has_lb  else '— no configurado'}")
-    print(f"  Ventana dedup: ±{DEDUP_WINDOW_SECS}s entre servicios")
-    print(f"  Volcado cada:  {SAVE_EVERY} páginas/lotes")
+    print(f"\n  ListenBrainz:  ✓ {LB_USERNAME}")
+    print(f"  Ventana dedup: ±{DEDUP_WINDOW_SECS}s")
 
     print(f"\n💾 Abriendo {DB_PATH}...")
     conn = sqlite3.connect(DB_PATH)
@@ -970,83 +800,34 @@ def main():
     conn.execute("PRAGMA synchronous=NORMAL")  # más rápido, seguro con WAL
     init_db(conn)
 
-    # ── Last.fm ──────────────────────────────────────────────────────────────
-    lfm_error = None
-    if has_lfm:
-        last_lfm = last_ts_for_source(conn, "lastfm")
-        # Si hay cursor guardado, ignoramos last_lfm (la sesión anterior
-        # puede tener datos más recientes que los antiguos en la paginación)
-        cursor_from = state_get(conn, "lfm_from_ts")
-        if cursor_from is not None:
-            from_ts_lfm = int(cursor_from)
-            print(f"\n📡 Last.fm — reanudando descarga interrumpida")
-        elif last_lfm:
-            from_ts_lfm = last_lfm + 1
-            dt = datetime.fromtimestamp(last_lfm, tz=timezone.utc)
-            print(f"\n📡 Last.fm — incremental desde {dt.strftime('%Y-%m-%d %H:%M')} UTC")
-        else:
-            from_ts_lfm = 0
-            print("\n📡 Last.fm — primera ejecución, historial completo")
-
-        print("\n⬇️  Last.fm...")
-        try:
-            s = fetch_lastfm(conn, LASTFM_USERNAME, from_ts=from_ts_lfm)
-        except LastfmError as exc:
-            if "error 33" not in str(exc):
-                lfm_error = f"{exc.__class__.__name__}: {exc}"
-                print(f"\n❌ Last.fm falló, sigo con el resto: {lfm_error}")
-            else:
-                # Desde dic. 2026 leer la API exige Pro. Los scrobbles siguen
-                # llegando por ListenBrainz, así que no es un fallo del job.
-                print("\n⏭️  Last.fm pide cuenta Pro para leer scrobbles: se salta; "
-                      "las escuchas nuevas llegan por ListenBrainz.")
-        except Exception as exc:
-            # Que un fallo de Last.fm no impida bajar ListenBrainz ni exportar;
-            # el error se repite al final y el script sale con código 1.
-            lfm_error = f"{exc.__class__.__name__}: {exc}"
-            print(f"\n❌ Last.fm falló, sigo con el resto: {lfm_error}")
-        else:
-            print(f"   Nuevos: {s['new']:,}  Dup-exacto: {s['dup_exact']:,}  "
-                  f"Sin artista: {s['no_artist']:,}")
-
     # ── ListenBrainz ─────────────────────────────────────────────────────────
-    if has_lb:
-        lb_cursor  = state_get(conn, "lb_max_ts_cursor")
-        lb_complete = state_get(conn, "lb_complete")
-        if lb_cursor:
-            print(f"\n📡 ListenBrainz — reanudando descarga interrumpida")
-        elif lb_complete == "1":
-            last_lb = last_ts_for_source(conn, "listenbrainz")
-            if last_lb:
-                dt = datetime.fromtimestamp(last_lb, tz=timezone.utc)
-                print(f"\n📡 ListenBrainz — incremental desde {dt.strftime('%Y-%m-%d %H:%M')} UTC")
-            else:
-                print("\n📡 ListenBrainz — primera ejecución, historial completo")
-        else:
-            print("\n📡 ListenBrainz — primera ejecución, historial completo")
+    lb_cursor   = state_get(conn, "lb_max_ts_cursor")
+    lb_complete = state_get(conn, "lb_complete")
+    last_lb     = last_ts_for_source(conn, "listenbrainz")
+    if lb_cursor:
+        print(f"\n📡 ListenBrainz — reanudando descarga interrumpida")
+    elif lb_complete == "1" and last_lb:
+        dt = datetime.fromtimestamp(last_lb, tz=timezone.utc)
+        print(f"\n📡 ListenBrainz — incremental desde {dt.strftime('%Y-%m-%d %H:%M')} UTC")
+    else:
+        print("\n📡 ListenBrainz — primera ejecución, historial completo")
 
-        print("\n⬇️  ListenBrainz...")
-        s = fetch_listenbrainz(conn, LB_USERNAME,
-                               from_ts=last_ts_for_source(conn, "listenbrainz"))
-        print(f"   Nuevos: {s['new']:,}  Dup-exacto: {s['dup_exact']:,}  "
-              f"Cruzados: {s['dup_cross']:,}  Sin artista: {s['no_artist']:,}")
+    print("\n⬇️  ListenBrainz...")
+    s = fetch_listenbrainz(conn, LB_USERNAME, from_ts=last_lb)
+    print(f"   Nuevos: {s['new']:,}  Dup-exacto: {s['dup_exact']:,}  "
+          f"Dup-ventana: {s['dup_cross']:,}  Sin artista: {s['no_artist']:,}")
 
     # ── Géneros ───────────────────────────────────────────────────────────────
     print("\n🌐 Géneros...")
-    enrich_genres(conn, source="both")
+    enrich_genres(conn)
 
     # ── Exportar ──────────────────────────────────────────────────────────────
-    username_display = " + ".join(filter(None, [LASTFM_USERNAME, LB_USERNAME]))
     print(f"\n📤 Exportando JSONs...")
-    export_json(conn, JSON_PATH, username_display=username_display)
+    export_json(conn, JSON_PATH, username_display=LB_USERNAME)
     export_detail_json(conn, DETAIL_JSON_PATH)
 
     conn.close()
-    print("\n✅ ¡Listo! Abre estadisticas_lastfm.html")
-    print("   Necesitas en la misma carpeta: lastfm_stats.json + lastfm_detail.json")
-    if lfm_error:
-        print(f"\n❌ Last.fm no se actualizó: {lfm_error}")
-        raise SystemExit(1)
+    print("\n✅ ¡Listo!")
 
 if __name__ == "__main__":
     main()
