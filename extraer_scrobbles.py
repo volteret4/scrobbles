@@ -34,6 +34,7 @@ Resiliencia:
 import sqlite3, json, time, re, os
 from datetime import datetime, timezone
 import requests
+MB_WS = os.environ.get("MB_BASE_URL", "http://127.0.0.1:8800/ws/2")  # mb_proxy (~/gits/pollo/mb_proxy)
 
 try:
     # En Docker las vars ya llegan vía env_file; sops_env es solo para
@@ -50,7 +51,7 @@ LB_USERNAME     = os.getenv("LB_USERNAME", "")
 LB_TOKEN        = os.getenv("LB_TOKEN", "")   # opcional
 
 LB_BASE      = "https://api.listenbrainz.org/1/"
-MB_BASE      = "https://musicbrainz.org/ws/2/"
+MB_BASE      = MB_WS + "/"
 MB_UA        = f"ScrobbleExtractor/1.0 ( {os.getenv('MB_CONTACT') or 'https://github.com/volteret4/scrobbles'} )"
 MB_RATE_LIMIT = 1.1
 
