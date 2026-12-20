@@ -431,7 +431,7 @@ def mb_get(endpoint, **params):
         MB_BASE + endpoint,
         params={**params, "fmt": "json"},
         headers={"User-Agent": MB_UA},
-        timeout=30
+        timeout=600
     )
     if r.status_code == 503:
         time.sleep(5)
