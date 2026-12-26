@@ -62,6 +62,10 @@ DETAIL_JSON_PATH = os.getenv("LASTFM_DETAIL_JSON", "lastfm_detail.json")
 # Ventana de dedup (segundos): misma escucha con timestamps algo distintos.
 DEDUP_WINDOW_SECS = 120
 
+# Ejecuciones seguidas sin respuesta de ListenBrainz antes de terminar con error.
+# Un corte suelto no pierde nada: la siguiente ejecución baja lo que falte.
+LB_MAX_SIN_RESPUESTA = 3
+
 MATRIX_TOP_ARTISTS = 25
 MATRIX_TOP_ALBUMS  = 25
 MATRIX_TOP_GENRES  = 20
@@ -253,10 +257,18 @@ def _commit_stats(conn, total_stats: dict, partial_stats: dict):
 # ─────────────────────────────────────────────
 #  LISTENBRAINZ
 # ─────────────────────────────────────────────
+class LBNoDisponible(Exception):
+    """ListenBrainz no da una respuesta válida tras todos los reintentos (corte pasajero)."""
+
 def lb_get(endpoint: str, token: str = "", _attempt: int = 0, **params) -> dict:
     """
     GET a ListenBrainz con reintentos automáticos.
-    Backoff exponencial: 5s, 10s, 20s, 40s, 80s, 160s (máx 6 intentos).
+    Backoff exponencial: 5s, 10s, 20s, 40s, 80s, 160s (máx 6 reintentos).
+    Se reintentan los cortes de red, los 5xx y los 200 cuyo cuerpo no es JSON
+    (ListenBrainz los da cuando está saturado). Si no se recupera, LBNoDisponible.
+
+    Los mensajes de reintento no llevan «error» ni el nombre de la excepción:
+    el vigilante de Ofelia avisaría aunque el reintento saliera bien.
     """
     MAX_RETRIES = 6
     headers = {"Accept": "application/json"}
@@ -271,37 +283,36 @@ def lb_get(endpoint: str, token: str = "", _attempt: int = 0, **params) -> dict:
             timeout=60
         )
     except (
-        requests.exceptions.ConnectionError,
+        requests.exceptions.ConnectionError,   # incluye SSLError
         requests.exceptions.Timeout,
-        requests.exceptions.SSLError,
         requests.exceptions.ChunkedEncodingError,
-    ) as exc:
-        if _attempt >= MAX_RETRIES:
-            raise
-        wait = 5 * (2 ** _attempt)
-        print(f"\n  LB: error de red ({exc.__class__.__name__}), "
-              f"reintento {_attempt+1}/{MAX_RETRIES} en {wait}s...", end="", flush=True)
-        time.sleep(wait)
-        return lb_get(endpoint, token, _attempt=_attempt + 1, **params)
+    ):
+        problema = "conexión cortada o sin respuesta"
+    else:
+        if r.status_code == 429:
+            retry = int(r.headers.get("X-RateLimit-Reset-In",
+                        r.headers.get("Retry-After", 10)))
+            print(f"\n  LB: rate limit, esperando {retry}s...", end="", flush=True)
+            time.sleep(retry + 1)
+            return lb_get(endpoint, token, _attempt=_attempt, **params)
 
-    if r.status_code == 429:
-        retry = int(r.headers.get("X-RateLimit-Reset-In",
-                    r.headers.get("Retry-After", 10)))
-        print(f"\n  LB: rate limit, esperando {retry}s...", end="", flush=True)
-        time.sleep(retry + 1)
-        return lb_get(endpoint, token, _attempt=_attempt, **params)
-
-    if r.status_code in (500, 502, 503, 504):
-        if _attempt >= MAX_RETRIES:
+        if r.status_code in (500, 502, 503, 504):
+            problema = f"HTTP {r.status_code}"
+        else:
             r.raise_for_status()
-        wait = 5 * (2 ** _attempt)
-        print(f"\n  LB: HTTP {r.status_code}, reintento {_attempt+1}/{MAX_RETRIES} "
-              f"en {wait}s...", end="", flush=True)
-        time.sleep(wait)
-        return lb_get(endpoint, token, _attempt=_attempt + 1, **params)
+            try:
+                return r.json()
+            except requests.exceptions.JSONDecodeError:
+                problema = (f"HTTP {r.status_code} sin JSON "
+                            f"({r.headers.get('Content-Type')}, {len(r.content)} bytes)")
 
-    r.raise_for_status()
-    return r.json()
+    if _attempt >= MAX_RETRIES:
+        raise LBNoDisponible(problema)
+    wait = 5 * (2 ** _attempt)
+    print(f"\n  LB: {problema}, reintento {_attempt+1}/{MAX_RETRIES} "
+          f"en {wait}s...", end="", flush=True)
+    time.sleep(wait)
+    return lb_get(endpoint, token, _attempt=_attempt + 1, **params)
 
 def fetch_listenbrainz(conn, username: str, from_ts: int = 0) -> dict:
     """
@@ -336,6 +347,9 @@ def fetch_listenbrainz(conn, username: str, from_ts: int = 0) -> dict:
             print(f"  ⏩ Incremental LB desde {dt.strftime('%Y-%m-%d %H:%M')} UTC")
         else:
             print("  Primera ejecución LB, descarga completa")
+        # Si se corta a mitad, la reanudación necesita este corte: el MAX(ts)
+        # de la BD ya será el de la primera página y se saltaría el resto.
+        state_set(conn, "lb_from_ts", effective_from)
     else:
         # Primera vez (o primer intento fallido sin cursor guardado)
         max_ts = None
@@ -358,7 +372,8 @@ def fetch_listenbrainz(conn, username: str, from_ts: int = 0) -> dict:
                 print(f"\n  ❌ Usuario '{username}' no encontrado en ListenBrainz.")
             else:
                 print(f"\n  ❌ Error ListenBrainz HTTP {e.response.status_code}: {e}")
-            break
+            # Sin tocar el cursor: no se da por completa una descarga a medias
+            raise SystemExit(1)
 
         listens = data.get("payload", {}).get("listens", [])
         if not listens:
@@ -814,7 +829,21 @@ def main():
         print("\n📡 ListenBrainz — primera ejecución, historial completo")
 
     print("\n⬇️  ListenBrainz...")
-    s = fetch_listenbrainz(conn, LB_USERNAME, from_ts=last_lb)
+    try:
+        s = fetch_listenbrainz(conn, LB_USERNAME, from_ts=last_lb)
+    except LBNoDisponible as e:
+        # Ni géneros ni exportación: MusicBrainz comparte servidor con
+        # ListenBrainz y enrich_genres daría por consultados a los artistas.
+        fallos = int(state_get(conn, "lb_sin_respuesta") or 0) + 1
+        state_set(conn, "lb_sin_respuesta", fallos)
+        conn.close()
+        if fallos >= LB_MAX_SIN_RESPUESTA:
+            print(f"\n❌ Error: ListenBrainz no responde en {fallos} ejecuciones seguidas ({e})")
+            raise SystemExit(1)
+        print(f"\n↻ ListenBrainz no responde ({e}); vez {fallos} de {LB_MAX_SIN_RESPUESTA} "
+              "antes de avisar. La próxima ejecución baja lo que falte.")
+        return
+    state_del(conn, "lb_sin_respuesta")
     print(f"   Nuevos: {s['new']:,}  Dup-exacto: {s['dup_exact']:,}  "
           f"Dup-ventana: {s['dup_cross']:,}  Sin artista: {s['no_artist']:,}")
 
