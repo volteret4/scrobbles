@@ -2,6 +2,8 @@
 
 Descarga todo tu historial de escuchas de **ListenBrainz** y lo guarda en una base SQLite (`lastfm_stats.db`) que otros programas pueden leer sin volver a pedírselo a la API.
 
+**[Instalación](#instalación)** · **[Uso](#uso)** · [Documentación](https://volteret4.github.io/docs/proyectos/scrobbles/)
+
 Antes se llamaba `lastfm_scrobbles` y también bajaba de Last.fm. Desde diciembre de 2026 la API de Last.fm solo deja leer con cuenta Pro, pero sigue aceptando scrobbles. Si enlazas tu cuenta de ListenBrainz con la de Last.fm, las dos tienen el mismo historial, así que basta con ListenBrainz. Si tu base ya tenía escuchas de Last.fm, se quedan.
 
 - **Incremental y reanudable:** la primera vez baja todo (con un historial largo, puede llevar un buen rato); después solo lo nuevo. Si se corta, sigue donde iba.
@@ -42,6 +44,10 @@ Sin Docker:
 ```bash
 pip install -r requirements.txt && python3 extraer_scrobbles.py
 ```
+
+## Uso
+
+La sincronización corre sola cada noche. Los datos quedan en `datos/`: consulta la base con cualquier programa de SQLite (hay un ejemplo abajo) o conéctala a los proyectos de [«Quién la usa»](#quién-la-usa). El servicio responde en el puerto 8797.
 
 ## La base de datos
 
